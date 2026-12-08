@@ -1,0 +1,165 @@
+================================================================================
+01 - TRANSFORMER ARCHITECTURE FROM SCRATCH (NOTES & ALGORITHM WALKTHROUGH)
+================================================================================
+
+BIG PICTURE (Simple Words):
+---------------------------
+Ye module ek modern LLM (LLaMA + Mistral + Mixtral style) ka core architecture
+bina kisi pre-built model ke PyTorch mein scratch se banata hai.
+Isme 5 main modern building blocks hain:
+  1. RMSNorm          (Fast Normalization)
+  2. RoPE             (Rotary Position Embeddings)
+  3. Sliding Window Attention (O(n * w) memory-efficient attention)
+  4. SiGLU            (Gated Activation Function)
+  5. Mixture of Experts (MoE) (Har token ke liye sirf Top-K experts chalana)
+
+
+--------------------------------------------------------------------------------
+TOPIC 1: RMSNorm (src/components/norm_layers.py)
+--------------------------------------------------------------------------------
+What is it (Simple Words):
+  Neural network ke andar numbers bahut bade ya bahut chhote na ho jayein, isliye
+  har layer ke pehle values ko scale (normalize) kiya jata hai.
+  LayerNorm mean aur variance dono nikalta hai, jabki RMSNorm sirf Root Mean
+  Square (RMS) se divide karta hai — isliye ye faster hai.
+
+Algorithm (Step-by-Step):
+  Step 1: Learnable scale parameter `self.weight` (gamma) initialize karo (ones).
+          [Code: self.weight = nn.Parameter(torch.ones(hidden_size))]
+  Step 2: Input `x` ke har element ka square lo, last dim par mean nikalo, `eps`
+          add karo (divide-by-zero se bachne ke liye), aur square root lo.
+          [Code: torch.sqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)]
+  Step 3: Input `x` ko is RMS value se divide karo (`_norm`).
+  Step 4: Normalized output ko `self.weight` se multiply karo.
+          [Code: output = self._norm(x.float()).type_as(x); return output * self.weight]
+
+How it is used:
+  `TransformerBlock` mein Attention aur MoE dono se pehle `RMSNorm` lagta hai
+  (Pre-Norm architecture).
+
+
+--------------------------------------------------------------------------------
+TOPIC 2: Rotary Position Embeddings - RoPE (src/components/rope.py)
+--------------------------------------------------------------------------------
+What is it (Simple Words):
+  Attention ko khud se nahi pata hota ki kaunsa word pehle aaya aur kaunsa baad
+  mein. RoPE har Query (Q) aur Key (K) vector ko uski token position ke hisaab
+  se 2D plane mein "rotate" kar deta hai. Isse dot-product (Q . K^T) mein tokens
+  ke beech ki relative distance automatically capture ho jati hai.
+
+Algorithm (Step-by-Step):
+  [Part A: Precompute Rotation Matrix -> get_rotation_matrix(dim, context_size, period)]
+  Step 1: Har dimension pair ke liye frequency (freqs) nikalo:
+          `exps = (1./dim) * torch.arange(0, (dim-1), 2)`
+          `freqs = 1. / torch.pow(period, exps)` (default period = 10000.0)
+  Step 2: Position indices banao `0` se `context_size - 1` tak.
+          [Code: token_indexes = torch.arange(0, context_size)]
+  Step 3: Outer product se har (position, freq) ka angle `theta` nikalo.
+          [Code: thetas = torch.outer(token_indexes, freqs)]
+  Step 4: Complex unit vectors banao (magnitude = 1, angle = theta):
+          `rotation_matrix = torch.polar(torch.ones_like(thetas), thetas)`
+
+  [Part B: Apply Rotation -> RoPE.forward(queries, keys)]
+  Step 1: Q aur K ke last dim `head_dim` ko 2-2 ke pairs mein reshape karo:
+          `(batch, num_heads, seq_len, head_dim // 2, 2)`
+  Step 2: Real pairs ko complex numbers mein convert karo (`torch.view_as_complex`).
+  Step 3: `self.rotation_matrix[:seq_length, :]` se element-wise multiply karo
+          (complex multiplication hi 2D rotation hai!).
+  Step 4: `torch.view_as_real` se wapas real tensor banakar original shape mein
+          reshape karo.
+
+How it is used:
+  `Transformer.__init__` ek baar `self.rotation_matrix` banata hai aur har
+  `EfficientSlidingWindowMultiheadAttention` ke andar `self.rope(queries, keys)`
+  call hota hai.
+
+
+--------------------------------------------------------------------------------
+TOPIC 3: Sliding Window Attention (src/components/attentions.py)
+--------------------------------------------------------------------------------
+What is it (Simple Words):
+  Standard Attention mein har token har doosre token ko dekhta hai -> O(n^2)
+  memory/time. Sliding Window Attention mein har token sirf apne aas-paas ke
+  `window_size` tokens par focus karta hai -> O(n * w) complexity.
+
+Algorithm (EfficientSlidingWindowMultiheadAttention.forward):
+  Step 1: Linear projection `self.qkv_linear(x)` se Q, K, V ek sath nikalo,
+          `num_heads` mein reshape/permute karo, aur `chunk(3, dim=-1)` se
+          `queries, keys, values` alag karo.
+  Step 2: `queries, keys = self.rope(queries, keys)` se position rotation lagao.
+  Step 3: Boundary tokens ke liye `keys` aur `values` par `padding = window_size // 2`
+          zero-padding lagao (`F.pad`).
+  Step 4: Bina `for` loop ke `.unfold(2, self.window_size, 1)` se har token ke
+          liye sliding window slice banao:
+          Shape -> `(batch, num_heads, seq_len, head_dim, window_size)`
+  Step 5: `torch.einsum('bnsh,bnshw->bnsw', queries, keys_windowed)` se Q . K^T
+          nikalo, `sqrt(head_dim)` se divide karo, aur `F.softmax(..., dim=-1)`
+          se attention weights nikalo.
+  Step 6: `torch.einsum('bnsw,bnshw->bsnh', attention, values_windowed)` se
+          weighted values (`context`) nikalo.
+  Step 7: Sabhi heads ko wapas `hidden_size` mein reshape karo aur `self.out(context)`
+          linear projection se pass karo.
+
+  (Note: Is file mein `SlidingWindowMultiheadAttention` ek loop-based naive
+   version bhi hai jo samajhne ke liye likha gaya hai.)
+
+How it is used:
+  Har `TransformerBlock` mein `self.attention_layer` ke roop mein.
+
+
+--------------------------------------------------------------------------------
+TOPIC 4: SiGLU Activation (src/components/activations.py)
+--------------------------------------------------------------------------------
+What is it (Simple Words):
+  ReLU jaise simple activation ki jagah ek "gated" activation: ek linear layer
+  data pass karta hai (`W(x)`), aur doosra linear layer + sigmoid (`sigmoid(W_g(x))`)
+  gate ki tarah decide karta hai ki kitna signal aage jaana chahiye.
+
+Algorithm (Step-by-Step):
+  Step 1: Do linear layers define karo (bina bias): `self.W` aur `self.W_g`.
+  Step 2: `self.W(x) * torch.sigmoid(self.W_g(x))` return karo.
+
+How it is used:
+  `moe.py` ke `FeedForward` expert network ke andar.
+
+
+--------------------------------------------------------------------------------
+TOPIC 5: Mixture of Experts - MoE (src/components/moe.py)
+--------------------------------------------------------------------------------
+What is it (Simple Words):
+  Ek bade FeedForward network ki jagah `num_experts` chhote `FeedForward`
+  networks hote hain. Har token ke liye ek Router (`gate`) decide karta hai ki
+  kaunse top-`k` (`n_experts_per_token`) experts us token ko process karenge.
+  Isse model ki capacity badhti hai bina har token par saare parameters chalaye.
+
+Algorithm (MoeLayer.forward):
+  Step 1: `y = self.gate(x)` se har token ke liye har expert ka score nikalo.
+          Shape: `(batch_size, seq_len, num_experts)`
+  Step 2: `topk = torch.topk(y, self.n_experts_per_token, -1)` se har token ke
+          top-k experts ke scores aur indices nikalo.
+  Step 3: `topk_weights = F.softmax(topk.values, dim=-1)` se top-k weights ko
+          normalize karo (sum = 1).
+  Step 4: Output tensor `out = torch.zeros_like(x)` initialize karo.
+  Step 5: Har expert `i` par loop chalao:
+          - `torch.where(topk.indices == i)` se wo tokens dhundo jahan expert `i`
+            select hua hai.
+          - Un tokens ko `expert(x[batch_idx, token_idx])` se pass karo.
+          - Routing weight `topk_weights[..., None]` se multiply karke `out` mein
+            add karo.
+
+How it is used:
+  Har `TransformerBlock` mein Attention ke baad `self.feed_forward = MoeLayer(...)`.
+
+
+--------------------------------------------------------------------------------
+TOPIC 6: TransformerBlock & Full Transformer (src/transformer/blocks.py & model.py)
+--------------------------------------------------------------------------------
+Algorithm (Full Forward Pass):
+  Step 1: Token IDs -> `self.embedding(x)` -> `(batch, seq_len, hidden_size)`
+  Step 2: `n_blocks` baar `TransformerBlock` chalao:
+          - `x = x + Attention(RMSNorm_1(x))`   (Residual connection)
+          - `x = x + MoE(RMSNorm_2(x))`         (Residual connection)
+  Step 3: Final projection `self.out(x)` -> `(batch, seq_len, vocabulary_size)`
+          logits milte hain (next-token prediction ke liye).
+================================================================================
+
