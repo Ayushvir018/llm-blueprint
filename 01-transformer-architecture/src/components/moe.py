@@ -61,3 +61,4 @@ class MoeLayer(nn.Module):
             out[batch_idx, token_idx] += topk_weights[batch_idx, token_idx, topk_idx, None] * expert(x[batch_idx, token_idx])
 
         return out
+        # add load balancing loss
